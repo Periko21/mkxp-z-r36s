@@ -251,6 +251,40 @@ if [ -f "$DIR/debug.txt" ]; then
     PERF_PID=$!
 fi
 
+# Si PortMaster esta instalado (ArkOS / dArkOSen), lanza gptokeyb en modo
+# solo-hotkey (sin .gptk) en un subshell aislado: cubre consolas donde
+# SELECT/START/FN emiten BTN_TRIGGER_HAPPY* en lugar de BTN_SELECT/BTN_START,
+# sin tocar LD_LIBRARY_PATH (32-bit) ni el mapeo SDL de mkxp-z.
+start_portmaster_hotkey() {
+    (
+        unset LD_LIBRARY_PATH
+        for _cf in "/opt/system/Tools/PortMaster" "/opt/tools/PortMaster" "/roms2/ports/PortMaster" "/roms/ports/PortMaster"; do
+            if [ -f "$_cf/control.txt" ]; then
+                controlfolder="$_cf"
+                # shellcheck disable=SC1091
+                source "$controlfolder/control.txt" >/dev/null 2>&1
+                [ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt" >/dev/null 2>&1
+                get_controls >/dev/null 2>&1
+                $GPTOKEYB "mkxp-z" >/dev/null 2>&1 &
+                break
+            fi
+        done
+    )
+}
+stop_portmaster_hotkey() {
+    if [ "$(id -u)" -eq 0 ]; then
+        pkill -9 -f "gptokeyb.*mkxp-z" 2>/dev/null || true
+    elif [ -n "$ZRAM_SU" ]; then
+        $ZRAM_SU pkill -9 -f "gptokeyb.*mkxp-z" 2>/dev/null || true
+    elif command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        sudo -n pkill -9 -f "gptokeyb.*mkxp-z" 2>/dev/null || true
+    else
+        pkill -9 -f "gptokeyb.*mkxp-z" 2>/dev/null || true
+    fi
+}
+
+start_portmaster_hotkey
+
 if [ -x "$DIR/exitwatch" ]; then
     "$DIR/exitwatch" "$GAME_PID" "$MARK" &
     WATCH_PID=$!
@@ -261,6 +295,7 @@ RC=$?
 
 [ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null
 [ -n "$PERF_PID" ]  && kill "$PERF_PID"  2>/dev/null
+stop_portmaster_hotkey
 
 sync
 
