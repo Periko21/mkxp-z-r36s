@@ -28,9 +28,14 @@
 #   4. Data/PkmnAnimations.rxdata (~12 MB):
 #      - Defers the eager pbLoadBattleAnimations call in Game.initialize
 #        (it is already lazy-loaded automatically on first battle/contest).
+#   5. Intro cinematic (IntroScreen.rb & Movie.rb):
+#      - Fixes Windows backslashes in the intro frame path for Linux, fixes
+#        the ~300 MB RPG::Cache frame leak in Movie#playInViewPort (and makes
+#        button-skipping responsive), and makes the intro video toggleable via
+#        an optional skip-intro.txt flag file (pass --skip-intro to create it).
 #
 # Usage:
-#   ruby tools/optimize-infinite-fusion.rb [--dry-run] [--no-backup] <game_dir>
+#   ruby tools/optimize-infinite-fusion.rb [--dry-run] [--no-backup] [--skip-intro] <game_dir>
 
 require "fileutils"
 require "optparse"
@@ -70,11 +75,12 @@ end
 SPARSE_ARRAY_THRESHOLD = 10_000
 VALID_MARSHAL_TYPES = ["{", "[", "o", "c", "u", "I", '"', ":", "i", "0", "T", "F", "f", "l", "/", "S", "U", "C", "e"].freeze
 
-options = { dry_run: false, backup: true }
+options = { dry_run: false, backup: true, skip_intro: false }
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: ruby #{$PROGRAM_NAME} [options] <game_dir>"
   opts.on("--dry-run", "Inspect and report changes without writing files") { options[:dry_run] = true }
   opts.on("--no-backup", "Do not create .bak copies before modifying files") { options[:backup] = false }
+  opts.on("--skip-intro", "Also create skip-intro.txt to skip the intro video on boot") { options[:skip_intro] = true }
   opts.on("-h", "--help", "Show this help") do
     puts opts
     exit 0
@@ -175,7 +181,7 @@ puts "Target: #{game_dir}#{options[:dry_run] ? ' (dry-run)' : ''}"
 # ---------------------------------------------------------------------------
 xor_key, enc_path = read_xor_key(scripts_dir)
 if xor_key
-  puts "[1/4] Detected #{xor_key.length}-byte XOR key in 000_Encryption.rb"
+  puts "[1/5] Detected #{xor_key.length}-byte XOR key in 000_Encryption.rb"
   if xor_key.length == 16
     src = File.read(enc_path)
     if src.include?("data.bytes.each_with_index.map")
@@ -227,13 +233,13 @@ if xor_key
     end
   end
 else
-  puts "[1/4] No 000_Encryption.rb XOR key found (assuming plain Marshal .dat files)"
+  puts "[1/5] No 000_Encryption.rb XOR key found (assuming plain Marshal .dat files)"
 end
 
 # ---------------------------------------------------------------------------
 # 2. Compact & pre-decrypt Data/messages.dat + patch 003_Intl_Messages.rb
 # ---------------------------------------------------------------------------
-puts "[2/4] Checking Data/messages.dat..."
+puts "[2/5] Checking Data/messages.dat..."
 messages_path = File.join(data_dir, "messages.dat")
 if File.exist?(messages_path)
   raw = File.binread(messages_path)
@@ -370,7 +376,7 @@ end
 # ---------------------------------------------------------------------------
 # 3. Pre-decrypt other XOR GameData .dat files + patch 001_GameData.rb
 # ---------------------------------------------------------------------------
-puts "[3/4] Checking Data/*.dat GameData files..."
+puts "[3/5] Checking Data/*.dat GameData files..."
 if xor_key
   decrypted_count = 0
   decrypted_bytes = 0
@@ -418,7 +424,7 @@ end
 # ---------------------------------------------------------------------------
 # 4. Precompile CUSTOM_SPRITES / BASE_SPRITES + defer pbLoadBattleAnimations
 # ---------------------------------------------------------------------------
-puts "[4/4] Checking sprite list caches and 001_StartGame.rb..."
+puts "[4/5] Checking sprite list caches and 001_StartGame.rb..."
 sprites_dir = File.join(data_dir, "sprites")
 
 custom_txt = File.join(sprites_dir, "CUSTOM_SPRITES")
@@ -498,6 +504,90 @@ if File.exist?(start_game_path)
   else
     puts "  - 001_StartGame.rb already up to date"
   end
+end
+
+# ---------------------------------------------------------------------------
+# 5. Intro cinematic: Linux path, Movie.rb RAM leak fix, optional skip-intro.txt
+# ---------------------------------------------------------------------------
+puts "[5/5] Checking intro cinematic scripts (IntroScreen.rb & Movie.rb)..."
+intro_path = File.join(scripts_dir, "052_InfiniteFusion", "Menus", "IntroScreen.rb")
+if File.exist?(intro_path)
+  src = File.read(intro_path)
+  orig_src = src.dup
+
+  src.gsub!('"Graphics\\\\Pictures\\\\Intro\\\\INTRO-%03d"', '"Graphics/Pictures/Intro/INTRO-%03d"')
+  unless src.include?('File.exist?("skip-intro.txt")')
+    src.sub!(
+      /^(\s*)playIntroCinematic(\s*)$/,
+      "\\1playIntroCinematic unless File.exist?(\"skip-intro.txt\")\\2"
+    )
+  end
+
+  if src != orig_src
+    write_with_backup(intro_path, src, options)
+    puts "  - Patched IntroScreen.rb (POSIX path + optional skip-intro.txt flag)"
+  else
+    puts "  - IntroScreen.rb already up to date"
+  end
+end
+
+movie_path = File.join(scripts_dir, "052_InfiniteFusion", "Menus", "Movie.rb")
+if File.exist?(movie_path)
+  src = File.read(movie_path)
+  orig_src = src.dup
+  eol = src.include?("\r\n") ? "\r\n" : "\n"
+
+  if src.include?("picture.bitmap = pbBitmap(frame)") && !src.include?("old_bmp.dispose")
+    replacement = [
+      "    picture = Sprite.new(viewport)",
+      "    picture.visible = true",
+      "    wait_frames = [Graphics.frame_rate / 20, 1].max",
+      "    skipped = false",
+      "    while (@currentFrame <= @maxFrame) && !skipped",
+      "      frame = sprintf(@framesPath, @currentFrame)",
+      "      old_bmp = picture.bitmap",
+      "      resolved = pbResolveBitmap(frame)",
+      "      picture.bitmap = resolved ? Bitmap.new(resolved) : nil",
+      "      old_bmp.dispose if old_bmp && !old_bmp.disposed?",
+      "      wait_frames.times do",
+      "        Graphics.update",
+      "        Input.update",
+      "        if @canStopEarly && (Input.trigger?(Input::USE) || Input.trigger?(Input::ACTION) ||",
+      "                             Input.trigger?(Input::BACK) || Input.trigger?(Input::SPECIAL))",
+      "          skipped = true",
+      "          break",
+      "        end",
+      "      end",
+      "      @currentFrame += 1",
+      "    end",
+      "    picture.bitmap.dispose if picture.bitmap && !picture.bitmap.disposed?",
+      "    picture.dispose"
+    ].join(eol)
+
+    src.sub!(
+      /^[ \t]*while \(@currentFrame <= @maxFrame\).*?\r?\n[ \t]*break if Input\.trigger\?\(Input::C\) && @canStopEarly\r?\n[ \t]*frame = sprintf\(@framesPath, @currentFrame\)\r?\n[ \t]*picture = Sprite\.new\(viewport\)\r?\n[ \t]*picture\.bitmap = pbBitmap\(frame\)\r?\n[ \t]*picture\.visible\s*=\s*true\r?\n[ \t]*pbWait\(Graphics\.frame_rate \/ 20\)\r?\n[ \t]*picture\.dispose\r?\n[ \t]*@currentFrame \+= 1\r?\n[ \t]*end/,
+      replacement
+    )
+  end
+
+  if src != orig_src
+    write_with_backup(movie_path, src, options)
+    puts "  - Patched Movie.rb (dispose frames instead of leaking ~300 MB in RPG::Cache + responsive skip)"
+  else
+    puts "  - Movie.rb already up to date"
+  end
+end
+
+skip_flag = File.join(game_dir, "skip-intro.txt")
+if options[:skip_intro]
+  if File.exist?(skip_flag)
+    puts "  - skip-intro.txt already present"
+  else
+    File.binwrite(skip_flag, "") unless options[:dry_run]
+    puts "  - Created skip-intro.txt (delete it anytime to re-enable the intro video)"
+  end
+else
+  puts "  - Intro video kept enabled (create an empty skip-intro.txt or pass --skip-intro to skip it)"
 end
 
 puts "Done."

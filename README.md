@@ -279,6 +279,10 @@ game's Ruby boot code and `.dat` layout, especially in **Infinite Fusion 2
 - **`Data/PkmnAnimations.rxdata`** (~12 MB) is eagerly loaded in
   `Game.initialize` even though `pbLoadBattleAnimations` already lazy-loads it
   on first battle or contest.
+- **Intro cinematic (`IntroScreen.rb` / `Movie.rb`)** uses Windows backslashes
+  in the frame path and loads all 378 PNG frames through `pbBitmap`
+  (`RPG::Cache`), keeping ~300 MB of decoded frames in RAM for the whole
+  session.
 
 `tools/optimize-infinite-fusion.rb` is an optional, host-side Ruby script
 (standard library only, no game files or keys included) that optimizes your
@@ -287,15 +291,18 @@ copy of the game folder before copying it to the SD card:
 ```sh
 ruby tools/optimize-infinite-fusion.rb --dry-run /path/to/mkxp-fusion
 ruby tools/optimize-infinite-fusion.rb /path/to/mkxp-fusion
+# Optional: also create skip-intro.txt to jump straight to the title screen
+ruby tools/optimize-infinite-fusion.rb --skip-intro /path/to/mkxp-fusion
 ```
 
 It compacts sparse `messages.dat` sections into Hashes (`28.4 MB` → `1.7 MB` in
 PIF 2), pre-decrypts XOR-obfuscated `Data/*.dat` files into plain Marshal,
 precompiles `CUSTOM_SPRITES` / `BASE_SPRITES` into `.rxdata` Marshal caches,
-and applies matching minimal patches to the game scripts (creating `.bak`
-backups unless `--no-backup` is passed). Each step is detected automatically,
-so the script is safe and idempotent on both Infinite Fusion 1 and Infinite
-Fusion 2.
+fixes the `Movie.rb` frame leak and Linux intro path, and makes the intro video
+toggleable via an empty `skip-intro.txt` file in the game folder (kept enabled
+by default unless `--skip-intro` is passed). All edits create `.bak` backups
+unless `--no-backup` is passed, and each step is detected automatically, so the
+script is safe and idempotent on both Infinite Fusion 1 and Infinite Fusion 2.
 
 ### Testing notes
 
