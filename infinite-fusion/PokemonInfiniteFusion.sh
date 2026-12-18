@@ -25,7 +25,41 @@ PERF="$DIR/perf-log.txt"
 QLOG="$DIR/guardados-apartados.txt"
 MARK="$DIR/exitwatch-marker.txt"
 ZRAM_MB=512
+
+# --- PortMaster control.txt (antes de cambiar XDG_DATA_HOME o LD_LIBRARY_PATH)
+# Si PortMaster esta presente en la consola (ArkOS / dArkOSen / AmberELEC),
+# cargarlo en la shell principal permite usar el hotkey nativo del sistema
+# (SELECT+START o FN+START en N36S/R36S) sin exponer librerias ARMv7 a gptokeyb.
+ORIG_XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+PM_LOADED=0
+if [ -d "/opt/system/Tools/PortMaster/" ]; then
+    controlfolder="/opt/system/Tools/PortMaster"
+elif [ -d "/opt/tools/PortMaster/" ]; then
+    controlfolder="/opt/tools/PortMaster"
+elif [ -d "$ORIG_XDG_DATA_HOME/PortMaster/" ]; then
+    controlfolder="$ORIG_XDG_DATA_HOME/PortMaster"
+elif [ -d "/roms2/ports/PortMaster/" ]; then
+    controlfolder="/roms2/ports/PortMaster"
+else
+    controlfolder="/roms/ports/PortMaster"
+fi
+
+if [ -f "$controlfolder/control.txt" ]; then
+    source "$controlfolder/control.txt"
+    [ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
+    type get_controls >/dev/null 2>&1 && get_controls
+    PM_LOADED=1
+fi
+
 cd "$DIR" || exit 1
+
+# Privilegios best-effort para /dev/input/event* (exitwatch) y zram en ArkOS.
+SYS_SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        SYS_SUDO="sudo -n"
+    fi
+fi
 
 rm -f "$MARK"
 
@@ -161,6 +195,9 @@ fi
 
 # --- Modo rendimiento ------------------------------------------------------
 SAVED_GOV=""
+WATCH_PID=""
+PERF_PID=""
+CLEANED_UP=0
 set_performance() {
     local f orig
     for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor \
@@ -181,6 +218,16 @@ restore_governors() {
     done <<< "$SAVED_GOV"
 }
 cleanup() {
+    [ "$CLEANED_UP" = "1" ] && return 0
+    CLEANED_UP=1
+    [ -n "$WATCH_PID" ] && $SYS_SUDO kill "$WATCH_PID" 2>/dev/null || true
+    $SYS_SUDO pkill -f "$DIR/exitwatch" 2>/dev/null || true
+    [ -n "$PERF_PID" ]  && kill "$PERF_PID" 2>/dev/null || true
+    if [ "$PM_LOADED" = "1" ] && type pm_finish >/dev/null 2>&1; then
+        pm_finish
+    else
+        $SYS_SUDO pkill -9 -f "gptokeyb.*mkxp-z" 2>/dev/null || true
+    fi
     restore_governors
     sync
     # Solo desmonto el zram si lo monte yo, para no pisar nada del sistema.
@@ -225,8 +272,8 @@ sample_perf() {
 }
 
 # --- Librerias -------------------------------------------------------------
-export LD_LIBRARY_PATH="$DIR:$LD_LIBRARY_PATH"
-export SDL_VIDEODRIVER=kmsdrm
+# LD_LIBRARY_PATH y SDL_VIDEODRIVER se pasan inline a ./mkxp-z (no exportados)
+# para que gptokeyb (64-bit) y pm_finish no hereden librerias ARMv7.
 
 if [ -f "$DIR/debug.txt" ]; then
     export MKXPZ_SDL_DEBUG=1
@@ -236,6 +283,7 @@ fi
 : > "$LOG"
 echo "=== inicio: $(date '+%Y-%m-%d %H:%M:%S') ===" >> "$LOG"
 echo "=== zram: $ZRAM_ESTADO ===" >> "$LOG"
+echo "=== PortMaster: loaded=$PM_LOADED  cf=${controlfolder:-none}  cfw=${CFW_NAME:-?}  gptokeyb=${GPTOKEYB:-none} ===" >> "$LOG"
 [ -n "$HORA_NOTA" ] && echo "$HORA_NOTA" >> "$LOG"
 if [ -f "$DIR/debug.txt" ]; then
     echo "=== debug.txt presente: se generara perf-log.txt ===" >> "$LOG"
@@ -243,6 +291,16 @@ else
     echo "=== SIN debug.txt: NO habra perf-log.txt en esta partida ===" >> "$LOG"
 fi
 
+# Hotkey de salida nativo de PortMaster (modo kill-only, sin -c para no
+# interferir con el mando SDL del motor): soporta SELECT+START y FN+START.
+if [ "$PM_LOADED" = "1" ] && [ -n "$GPTOKEYB" ]; then
+    $ESUDO killall -9 gptokeyb gptokeyb2 2>/dev/null || true
+    $GPTOKEYB "mkxp-z" &
+    type pm_platform_helper >/dev/null 2>&1 && pm_platform_helper "$DIR/mkxp-z"
+fi
+
+LD_LIBRARY_PATH="$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+SDL_VIDEODRIVER=kmsdrm \
 ./mkxp-z >> "$LOG" 2>&1 &
 GAME_PID=$!
 
@@ -252,15 +310,15 @@ if [ -f "$DIR/debug.txt" ]; then
 fi
 
 if [ -x "$DIR/exitwatch" ]; then
-    "$DIR/exitwatch" "$GAME_PID" "$MARK" &
+    $SYS_SUDO "$DIR/exitwatch" "$GAME_PID" "$MARK" &
     WATCH_PID=$!
 fi
 
 wait "$GAME_PID"
 RC=$?
 
-[ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null
-[ -n "$PERF_PID" ]  && kill "$PERF_PID"  2>/dev/null
+[ -n "$WATCH_PID" ] && $SYS_SUDO kill "$WATCH_PID" 2>/dev/null || true
+[ -n "$PERF_PID" ]  && kill "$PERF_PID"  2>/dev/null || true
 
 sync
 
@@ -308,6 +366,9 @@ sync
 
 if grep -qF "Could not detect an available audio device" "$LOG"; then
     echo "--- reintentando sin audio (ALSOFT_DRIVERS=null) ---" >> "$LOG"
-    ALSOFT_DRIVERS=null ./mkxp-z >> "$LOG" 2>&1
+    ALSOFT_DRIVERS=null \
+    LD_LIBRARY_PATH="$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    SDL_VIDEODRIVER=kmsdrm \
+    ./mkxp-z >> "$LOG" 2>&1
     sync
 fi
