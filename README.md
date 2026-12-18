@@ -261,14 +261,58 @@ lever.
   launcher.
 - **`hora.txt`** — per-game fake time, see the day/night section above.
 
+### Speeding up initial load (optional)
+
+Most of the 45–85 s startup wait is not SD card bandwidth — it comes from the
+game's Ruby boot code and `.dat` layout, especially in **Infinite Fusion 2
+(Hoenn)**:
+
+- **`Data/messages.dat`** stores Species, Kinds, Entries and FormNames as four
+  1,000,034-element Arrays (because triple-fusion IDs reach `1000033`), padding
+  ~3.99 million empty `""` strings into a 28.4 MB file that is then decrypted
+  byte-by-byte in pure Ruby (`Encryption.xor`), deserialised via `Marshal.load`,
+  and loaded a **second** time by `@@messagesFallback` on the first empty lookup.
+- **GameData `Data/*.dat`** files are also XOR-obfuscated and decoded
+  byte-by-byte in Ruby on every boot.
+- **`Data/sprites/CUSTOM_SPRITES`** (~232,800 lines) is parsed line-by-line
+  with a regex on every launch.
+- **`Data/PkmnAnimations.rxdata`** (~12 MB) is eagerly loaded in
+  `Game.initialize` even though `pbLoadBattleAnimations` already lazy-loads it
+  on first battle or contest.
+- **Intro cinematic (`IntroScreen.rb` / `Movie.rb`)** uses Windows backslashes
+  in the frame path and loads all 378 PNG frames through `pbBitmap`
+  (`RPG::Cache`), keeping ~300 MB of decoded frames in RAM for the whole
+  session.
+
+`tools/optimize-infinite-fusion.rb` is an optional, host-side Ruby script
+(standard library only, no game files or keys included) that optimizes your
+copy of the game folder before copying it to the SD card:
+
+```sh
+ruby tools/optimize-infinite-fusion.rb --dry-run /path/to/mkxp-fusion
+ruby tools/optimize-infinite-fusion.rb /path/to/mkxp-fusion
+# Optional: also create skip-intro.txt to jump straight to the title screen
+ruby tools/optimize-infinite-fusion.rb --skip-intro /path/to/mkxp-fusion
+```
+
+It compacts sparse `messages.dat` sections into Hashes (`28.4 MB` → `1.7 MB` in
+PIF 2), pre-decrypts XOR-obfuscated `Data/*.dat` files into plain Marshal,
+precompiles `CUSTOM_SPRITES` / `BASE_SPRITES` into `.rxdata` Marshal caches,
+fixes the `Movie.rb` frame leak and Linux intro path, and makes the intro video
+toggleable via an empty `skip-intro.txt` file in the game folder (kept enabled
+by default unless `--skip-intro` is passed). All edits create `.bak` backups
+unless `--no-backup` is passed, and each step is detected automatically, so the
+script is safe and idempotent on both Infinite Fusion 1 and Infinite Fusion 2.
+
 ### Testing notes
 
 - **Power-cycle the console between test runs.** Mali GPU memory left behind by
   a SIGKILLed process survives the process and accumulates; comparing two runs
   without a reboot gives false numbers. (That is how the sprite folders were
   wrongly blamed for crashes that were really a lack of swap.)
-- Initial load takes 45–85 s: that is Ruby reading and deserialising ~100 MB of
-  `.dat` files from the SD card.
+- Unoptimized initial load takes 45–85 s on the RK3326 (see
+  [Speeding up initial load](#speeding-up-initial-load-optional) above to cut
+  this drastically).
 - **Known issue:** confirm/cancel feel swapped compared with Fire Ash (A cancels,
   B confirms). It is the same binary, so this comes from the game, not the
   engine.
