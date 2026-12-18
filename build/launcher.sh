@@ -12,7 +12,41 @@
 DIR="/roms/ports/mkxp"
 LOG="$DIR/mkxp-log.txt"
 PERF="$DIR/perf-log.txt"
+
+# --- PortMaster control.txt (antes de cambiar XDG_DATA_HOME o LD_LIBRARY_PATH)
+# Si PortMaster esta presente en la consola (ArkOS / dArkOSen / AmberELEC),
+# cargarlo en la shell principal permite usar el hotkey nativo del sistema
+# (SELECT+START o FN+START en N36S/R36S) sin exponer librerias ARMv7 a gptokeyb.
+ORIG_XDG_DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+PM_LOADED=0
+if [ -d "/opt/system/Tools/PortMaster/" ]; then
+    controlfolder="/opt/system/Tools/PortMaster"
+elif [ -d "/opt/tools/PortMaster/" ]; then
+    controlfolder="/opt/tools/PortMaster"
+elif [ -d "$ORIG_XDG_DATA_HOME/PortMaster/" ]; then
+    controlfolder="$ORIG_XDG_DATA_HOME/PortMaster"
+elif [ -d "/roms2/ports/PortMaster/" ]; then
+    controlfolder="/roms2/ports/PortMaster"
+else
+    controlfolder="/roms/ports/PortMaster"
+fi
+
+if [ -f "$controlfolder/control.txt" ]; then
+    source "$controlfolder/control.txt"
+    [ -f "${controlfolder}/mod_${CFW_NAME}.txt" ] && source "${controlfolder}/mod_${CFW_NAME}.txt"
+    type get_controls >/dev/null 2>&1 && get_controls
+    PM_LOADED=1
+fi
+
 cd "$DIR" || exit 1
+
+# Privilegios best-effort para /dev/input/event* (exitwatch) en ArkOS sin root.
+SYS_SUDO=""
+if [ "$(id -u)" -ne 0 ]; then
+    if command -v sudo >/dev/null 2>&1 && sudo -n true 2>/dev/null; then
+        SYS_SUDO="sudo -n"
+    fi
+fi
 
 # --- Modo rendimiento ------------------------------------------------------
 # Por defecto la consola usa un governor "ondemand"/"schedutil": mantiene la
@@ -26,6 +60,9 @@ cd "$DIR" || exit 1
 #
 # Best-effort: si el sistema no deja escribir, se ignora y el juego arranca.
 SAVED_GOV=""
+WATCH_PID=""
+PERF_PID=""
+CLEANED_UP=0
 set_performance() {
     local f orig
     for f in /sys/devices/system/cpu/cpufreq/policy*/scaling_governor \
@@ -45,7 +82,22 @@ restore_governors() {
         [ -n "$f" ] && [ -w "$f" ] && echo "$orig" > "$f" 2>/dev/null
     done <<< "$SAVED_GOV"
 }
-trap restore_governors EXIT
+cleanup() {
+    [ "$CLEANED_UP" = "1" ] && return 0
+    CLEANED_UP=1
+    [ -n "$WATCH_PID" ] && $SYS_SUDO kill "$WATCH_PID" 2>/dev/null || true
+    $SYS_SUDO pkill -f "$DIR/exitwatch" 2>/dev/null || true
+    [ -n "$PERF_PID" ]  && kill "$PERF_PID" 2>/dev/null || true
+    if [ "$PM_LOADED" = "1" ] && type pm_finish >/dev/null 2>&1; then
+        pm_finish
+    else
+        $SYS_SUDO pkill -9 -f "gptokeyb.*mkxp-z" 2>/dev/null || true
+    fi
+    restore_governors
+    sync
+    return 0
+}
+trap cleanup EXIT
 set_performance
 
 # --- Muestreador de diagnostico --------------------------------------------
@@ -89,10 +141,8 @@ sample_perf() {
 # --- Librerias -------------------------------------------------------------
 # El motor trae su propia libstdc++ / libgomp / libgcc_s / libruby por si las
 # de la consola son mas antiguas. La libc SI es la de la consola (a proposito).
-export LD_LIBRARY_PATH="$DIR:$LD_LIBRARY_PATH"
-
-# Sin X11 ni Wayland, KMS/DRM es el modo de dibujar directamente en pantalla.
-export SDL_VIDEODRIVER=kmsdrm
+# Se pasa inline a ./mkxp-z (no exportado) para que gptokeyb (64-bit) y
+# pm_finish no hereden librerias ARMv7.
 
 # Doble buffer: quita un fotograma de retardo a cambio de algo de rendimiento.
 # Desactivado porque ahora el problema es la fluidez, no la latencia.
@@ -106,7 +156,22 @@ if [ -f "$DIR/debug.txt" ]; then
 fi
 
 # --- Lanzamiento -----------------------------------------------------------
-./mkxp-z > "$LOG" 2>&1 &
+{
+    echo "=== inicio: $(date '+%Y-%m-%d %H:%M:%S') ==="
+    echo "=== PortMaster: loaded=$PM_LOADED  cf=${controlfolder:-none}  cfw=${CFW_NAME:-?}  gptokeyb=${GPTOKEYB:-none} ==="
+} > "$LOG"
+
+# Hotkey de salida nativo de PortMaster (modo kill-only, sin -c para no
+# interferir con el mando SDL del motor): soporta SELECT+START y FN+START.
+if [ "$PM_LOADED" = "1" ] && [ -n "$GPTOKEYB" ]; then
+    $ESUDO killall -9 gptokeyb gptokeyb2 2>/dev/null || true
+    $GPTOKEYB "mkxp-z" &
+    type pm_platform_helper >/dev/null 2>&1 && pm_platform_helper "$DIR/mkxp-z"
+fi
+
+LD_LIBRARY_PATH="$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+SDL_VIDEODRIVER=kmsdrm \
+./mkxp-z >> "$LOG" 2>&1 &
 GAME_PID=$!
 
 if [ -f "$DIR/debug.txt" ]; then
@@ -114,21 +179,23 @@ if [ -f "$DIR/debug.txt" ]; then
     PERF_PID=$!
 fi
 
-# Devuelve el SELECT+START de siempre para salir a la interfaz de ArkOS: mkxp-z
-# lee el mando por SDL y no conoce esa convencion.
+# Respaldo independiente de PortMaster: exitwatch lee /dev/input/event* en
+# solo lectura para SELECT+START en consolas sin PortMaster.
 if [ -x "$DIR/exitwatch" ]; then
-    "$DIR/exitwatch" "$GAME_PID" &
+    $SYS_SUDO "$DIR/exitwatch" "$GAME_PID" &
     WATCH_PID=$!
 fi
 
 wait "$GAME_PID"
-[ -n "$WATCH_PID" ] && kill "$WATCH_PID" 2>/dev/null
-[ -n "$PERF_PID" ]  && kill "$PERF_PID"  2>/dev/null
+[ -n "$WATCH_PID" ] && $SYS_SUDO kill "$WATCH_PID" 2>/dev/null || true
+[ -n "$PERF_PID" ]  && kill "$PERF_PID" 2>/dev/null || true
 
 # Red de seguridad: SOLO si el motor aborto por no encontrar tarjeta de sonido,
 # reintenta una vez con la salida de audio nula.
 if grep -qF "Could not detect an available audio device" "$LOG"; then
     echo "--- reintentando sin audio (ALSOFT_DRIVERS=null) ---" >> "$LOG"
-    ALSOFT_DRIVERS=null ./mkxp-z >> "$LOG" 2>&1
+    ALSOFT_DRIVERS=null \
+    LD_LIBRARY_PATH="$DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+    SDL_VIDEODRIVER=kmsdrm \
+    ./mkxp-z >> "$LOG" 2>&1
 fi
-

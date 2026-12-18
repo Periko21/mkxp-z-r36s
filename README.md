@@ -397,6 +397,17 @@ which KMS/DRM cannot display.
 the combo sends `SIGTERM` (which SDL turns into a clean `SDL_QUIT`), escalating
 to `SIGKILL` only after a grace period.
 
+On consoles that **do** have PortMaster installed (e.g. ArkOS / dArkOSen /
+AmberELEC, including devices such as the N36S/R36S where the system exit hotkey
+is `FN`+`START` or evdev button codes differ), the launchers also source
+PortMaster's `control.txt` before launching `mkxp-z`, run `$GPTOKEYB "mkxp-z"`
+in kill-only mode (no `-c`, so SDL controls are untouched) plus
+`pm_platform_helper`, and call `pm_finish` on exit. The 32-bit `LD_LIBRARY_PATH`
+is passed **inline** only to `./mkxp-z` so 64-bit `gptokeyb` and `pm_finish`
+never inherit ARMv7 libraries, while `exitwatch` (with non-interactive
+`sudo -n` if needed) remains active as a standalone fallback when PortMaster is
+absent.
+
 ### 9. Face buttons felt inverted
 
 mkxp-z's PC default puts confirm on the bottom face button. Every other emulator
